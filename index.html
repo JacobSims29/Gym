@@ -257,6 +257,7 @@ const SCHEMA = 14;  // bump whenever the saved data shape changes, and add a mig
 const SCRATCH_KEY = "gymlog.scratch.v1";   // the hot path: rewritten while you type a set, kept out of the main blob
 const LIB_STALE_KEY = "gymlog.lib.v1";     // retired in v13; removed on load to reclaim the space
 const PRE_KEY = "gymlog.pre.v1";           // copy of the data as it stood before the last upgrade
+const UNDO_KEY = "gymlog.undo.v1";         // the data as it stood immediately before the last restore
 const PRE_MAX = 800000;                    // chars — don't take a snapshot bigger than this
 const SAVE_DEBOUNCE = 500;                 // ms — coalesce keystroke writes
 const DEFAULT_TARGETS = { calMin:2000, calMax:2200, pMin:150, pMax:200, cMin:180, cMax:280, fMin:50, fMax:80, fbMin:25, fbMax:40 };
@@ -281,6 +282,27 @@ let blocked = null;
 const iso = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 const today = () => iso(new Date());
 const pd = s => { const [y,m,d]=s.split("-").map(Number); return new Date(y,m-1,d); };
+
+/* The app is added to the home screen and iOS keeps the page resident for days, so
+   `today()` captured at load goes stale the moment the date rolls over. Every screen
+   that defaults to "today" then quietly means yesterday: the weigh-in field overwrites
+   yesterday's reading, and food or a session lands on the wrong day. This is the day
+   the UI was last built for; anything still sitting on it is following "today" and is
+   moved forward, while a date deliberately set to some other day is left alone. */
+let uiDay = today();
+function dayRollover(){
+  const now = today();
+  if(now === uiDay) return false;
+  const was = uiDay;
+  uiDay = now;
+  if(typeof trainDate !== "undefined" && trainDate === was){
+    trainDate = now;
+    if(typeof calMonth !== "undefined") calMonth = pd(now);
+    seedDraft();
+  }
+  if(typeof dietDate !== "undefined" && dietDate === was) dietDate = now;
+  return true;   // the weigh-in field carries no state of its own; re-rendering refills it
+}
 const dow = s => DAYS[pd(s).getDay()];
 const wk = s => Math.floor((pd(s)-pd(START))/864e5/7)+1;
 const shortD = s => pd(s).toLocaleDateString("en-US",{month:"short",day:"numeric"});
@@ -556,16 +578,52 @@ function downloadRaw(){
   render();
 }
 
+/* A restore replaces everything, and confirming a dialog is one tap. Stash what is being
+   replaced first so a misclick is recoverable — one slot, overwritten by the next restore.
+   Refuses to stash data the app cannot read or that is empty: overwriting a good stash
+   with nothing would turn the safety net into the thing that loses the data. */
+function stashUndo(label){
+  try{
+    if(blocked || looksEmpty()) return false;
+    localStorage.setItem(UNDO_KEY, JSON.stringify({
+      at: today(), when: Date.now(), label, schema: SCHEMA, data: JSON.stringify(D)
+    }));
+    return true;
+  }catch(e){ return false; }   // out of room: the restore still proceeds, just without an undo
+}
+function undoStash(){
+  try{ const v = localStorage.getItem(UNDO_KEY); return v ? JSON.parse(v) : null; }catch(e){ return null; }
+}
+function undoRestore(){
+  const u = undoStash();
+  if(!u || !u.data) return;
+  if(!confirm(`Put back the data as it was before ${u.label}? Anything logged since that restore is lost.`)) return;
+  try{
+    const parsed = JSON.parse(u.data);
+    blocked = null;
+    D = migrate(parsed);
+    try{ localStorage.removeItem(UNDO_KEY); }catch(e){}
+    save(); saveScratch(); invalidateFoods(); invalidateLogStats(); ensureSelection(); seedDraft();
+    note = "Put back. The restore has been undone.";
+  }catch(e){ err = "That undo copy could not be read."; }
+  render();
+}
+function discardUndo(){
+  try{ localStorage.removeItem(UNDO_KEY); }catch(e){}
+  note = "Undo copy discarded."; render();
+}
+
 function restorePreSnapshot(){
   const snap = preSnapshot();
   if(!snap || !snap.data) return;
-  if(!confirm(`Roll back to the copy taken on ${snap.at}, before the upgrade from v${snap.from} to v${snap.to}? Anything logged since then is lost.`)) return;
+  if(!confirm(`Roll back to the copy taken on ${snap.at}, before the upgrade from v${snap.from} to v${snap.to}?\n\nAnything logged since then is lost. An undo copy is kept on the Backup tab.`)) return;
+  const stashed = stashUndo(`the roll back to the ${snap.at} copy`);
   try{
     const parsed = JSON.parse(snap.data);
     blocked = null;                      // the snapshot is readable by definition of how it was taken
     D = migrate(parsed);
     save(); saveScratch(); invalidateFoods(); invalidateLogStats(); ensureSelection(); seedDraft();
-    note = `Rolled back to the ${snap.at} copy.`;
+    note = `Rolled back to the ${snap.at} copy.` + (stashed ? " Undo is available below." : "");
   }catch(e){ err = "That snapshot could not be read."; }
   render();
 }
@@ -1316,6 +1374,14 @@ const K_LOSS = 3500, K_GAIN = 3000;        // kcal per lb of tissue
 const TDEE_WINDOWS = [21, 28, 42, 56, 70, 84];
 const TDEE_SE_TARGET = 100;                // kcal/day — the bar for calling it usable
 const TDEE_MIN_WEIGHTS = 8, TDEE_MIN_DAYS = 14, TDEE_MIN_COVERAGE = 0.6;
+/* A day with no entries is skipped outright — it says nothing about what was eaten.
+   The harder case is a day that was opened and then abandoned: one logged snack reads
+   as a 200-calorie day and drags the mean down hard, while the day count stays high so
+   the estimate still looks confident. Anything under this fraction of the window's own
+   median is treated as abandoned rather than as a real day. Tied to the median rather
+   than a fixed number so it scales with actual intake, and the median is robust to the
+   very days it is screening out. Set to 0 to count every logged day as it stands. */
+const TDEE_PARTIAL_FRAC = 0.5;
 
 // ordinary least squares through {x: day, y: lb}, returning the slope and its
 // standard error; raw weigh-ins, never the EWMA, whose smoothing would understate it
@@ -1364,16 +1430,25 @@ function tdeeOver(days){
   const logged = [];
   for(let t = firstMs; t <= lastMs - 864e5; t += 864e5){
     const ds = iso(new Date(t));
-    if(dayEntries(ds).length) logged.push(ds);
+    if(dayEntries(ds).length) logged.push(ds);   // no entries at all: the day is unknown, not zero
   }
-  if(logged.length < TDEE_MIN_DAYS) return null;
-  const intake = logged.reduce((a,ds) => a + dayTotals(ds).cal, 0) / logged.length;
+  if(!logged.length) return null;
+
+  const cal = new Map(logged.map(ds => [ds, dayTotals(ds).cal]));
+  const sorted = [...cal.values()].sort((a,b) => a-b);
+  const median = sorted[Math.floor(sorted.length/2)];
+  const floor = median * TDEE_PARTIAL_FRAC;
+  const full = logged.filter(ds => cal.get(ds) >= floor);
+  const partial = logged.length - full.length;
+
+  if(full.length < TDEE_MIN_DAYS) return null;
+  const intake = full.reduce((a,ds) => a + cal.get(ds), 0) / full.length;
 
   const perWeek = fit.slope*7, seWeek = fit.se*7;
   const k = perWeek < 0 ? K_LOSS : K_GAIN;
   return {
-    days, weighIns: pts.length, loggedDays: logged.length,
-    intakeDays, coverage: logged.length/intakeDays,
+    days, weighIns: pts.length, loggedDays: full.length, partial, floor,
+    intakeDays, coverage: full.length/intakeDays,
     perWeek, seWeek, intake, k,
     tdee: intake - k*perWeek/7,
     se: k*seWeek/7
@@ -1403,7 +1478,7 @@ function tdeeCard(){
   const rate = e.perWeek;
   const dir = rate < -0.05 ? "losing" : rate > 0.05 ? "gaining" : "holding";
   const body = `<div class="sub" style="margin-top:8px;line-height:1.6">
-      Over the last ${e.days} days: ${e.weighIns} weigh-ins, and ${e.loggedDays} of the ${e.intakeDays} days those weigh-ins measure are logged (${Math.round(e.coverage*100)}%).<br>
+      Over the last ${e.days} days: ${e.weighIns} weigh-ins, and ${e.loggedDays} of the ${e.intakeDays} days those weigh-ins measure are fully logged (${Math.round(e.coverage*100)}%).${e.partial ? ` ${e.partial} day${e.partial===1?"":"s"} under ${commas(Math.round(e.floor))} cal left out as part-logged.` : ""}<br>
       Averaging ${commas(Math.round(e.intake))} cal a day while ${dir} ${Math.abs(rate).toFixed(2)} lb/week.
     </div>`;
   if(e.confident) return `<div class="card">
@@ -1440,7 +1515,7 @@ function preSnapshotCard(){
 
 function storageStats(){
   const len = k => { try{ const v = localStorage.getItem(k); return v ? v.length : 0; }catch(e){ return 0; } };
-  const core = len(KEY), scratch = len(SCRATCH_KEY), snap = len(PRE_KEY);
+  const core = len(KEY), scratch = len(SCRATCH_KEY), snap = len(PRE_KEY) + len(UNDO_KEY);
   const log = JSON.stringify(NUT().log||{}).length;
   const sessions = JSON.stringify(D.sessions||[]).length;
   const foods = JSON.stringify(NUT().foods||[]).length;
@@ -1476,6 +1551,19 @@ function storageCard(){
 }
 
 const clockOf = iso => { try{ return new Date(iso).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}); }catch(e){ return ""; } };
+function undoCard(){
+  const u = undoStash();
+  if(!u) return "";
+  const mins = Math.floor((Date.now() - (u.when||0))/60000);
+  const when = mins < 1 ? "just now" : mins < 60 ? `${mins} min ago`
+             : mins < 1440 ? `${Math.floor(mins/60)} h ago` : `${Math.floor(mins/1440)} d ago`;
+  return `<div class="warn" style="margin-top:12px;font-size:13px;line-height:1.5">
+      Your data from before ${esc(u.label)} (${when}) is still here.
+    </div>
+    <button class="ghost" onclick="undoRestore()">↩ Undo that restore</button>
+    <button class="ghost" onclick="discardUndo()">Discard the undo copy</button>`;
+}
+
 function cloudBackupCard(){
   const when = syncState.at ? new Date(syncState.at) : null;
   const mins = when ? Math.floor((Date.now() - syncState.at)/60000) : null;
@@ -1545,6 +1633,7 @@ function viewBackup(){
   <button class="primary" onclick="exportAll()" style="margin-bottom:12px">⬇ Export everything</button>
   <input type="file" accept="application/json" id="impFile" class="hide" onchange="importAll(event)">
   <button class="ghost" onclick="document.getElementById('impFile').click()">⬆ Restore from a backup file</button>
+  ${undoCard()}
   ${cloudBackupCard()}
   ${note ? `<p class="ok">${esc(note)}</p>` : ""}
   <p class="sub" style="margin-top:16px;line-height:1.5">
@@ -3194,9 +3283,23 @@ function movePlan(id,dir){
 }
 
 function addWeight(){
-  const date = document.getElementById("wDate").value;
+  const el = document.getElementById("wDate");
+  const now = today();
+  /* A field still showing the day this screen was built for, read on a later day, is a
+     stale default rather than a date anyone picked — refill it rather than writing
+     yesterday. Re-rendering here instead would throw away the number just typed. */
+  if(el && el.value === uiDay && uiDay !== now) el.value = now;
+  dayRollover();
+  const date = el ? el.value : "";
   const val = parseFloat(document.getElementById("wVal").value);
   if(!date || isNaN(val)) return;
+  /* Re-weighing today and correcting the number is routine, so that stays silent.
+     Replacing a reading on an earlier day is how history gets rewritten by accident,
+     and it is rare enough on purpose to be worth a question. */
+  const prev = D.weights.find(w => w.date === date);
+  if(prev && date !== today() && Math.abs(prev.value - val) > 0.001){
+    if(!confirm(`${shortD(date)} already has ${fmtNum(prev.value)} lb logged. Replace it with ${fmtNum(val)} lb?`)) return;
+  }
   D.weights = [...D.weights.filter(w=>w.date!==date), {date,value:val}].sort((a,b)=>b.date.localeCompare(a.date));
   save(); render();
 }
@@ -3220,11 +3323,12 @@ async function exportAll(){
    restore gets the same version check and the same migration as a file does.
    Throws before anything is written; a NewerBackup is reported, not applied. */
 function NewerBackup(v){ this.v = v; }
-function applyBackupObject(parsed){
+function applyBackupObject(parsed, label){
   if(!parsed || !parsed.data) throw new Error("bad file");
   const v = Number(parsed.version) || Number(parsed.data.schema) || 1;
   if(v > SCHEMA) throw new NewerBackup(v);
   const upgraded = migrate(Object.assign({}, parsed.data, { schema:v }));   // throws before anything is written
+  stashUndo(label || "that restore");   // only after the migration succeeds; a failed restore changes nothing
   D = upgraded;
   blocked = null;                     // a good file supersedes whatever we couldn't read
   save(); saveScratch(); invalidateFoods(); invalidateLogStats(); ensureSelection(); seedDraft();
@@ -3238,7 +3342,7 @@ async function importAll(e){
   if(!file) return;
   note = "";
   try{
-    const v = applyBackupObject(JSON.parse(await file.text()));
+    const v = applyBackupObject(JSON.parse(await file.text()), "restoring from a file");
     note = restoredMsg(v);
   }
   catch(ex){
@@ -3351,7 +3455,7 @@ async function cloudRestore(date){
     const res = await fetch(SYNC_URL + "?date=" + encodeURIComponent(date), { headers:{ "x-gym-code": syncCode } });
     const out = await res.json();
     if(!res.ok) throw new Error(out.error || ("HTTP " + res.status));
-    const v = applyBackupObject(out);
+    const v = applyBackupObject(out, `restoring the ${date} cloud copy`);
     note = restoredMsg(v) + ` (cloud copy from ${date})`;
   }catch(e){
     err = e instanceof NewerBackup ? newerMsg(e.v)
@@ -3409,6 +3513,7 @@ function render(){
     const el = document.getElementById(focus.id);
     if(el){ el.focus(); if(focus.sel){ try { el.setSelectionRange(focus.sel.s, focus.sel.e); } catch(_) {} } }
   }
+  uiDay = today();
   TIMER.sync();
   TIMER.draw();
 }
@@ -3443,6 +3548,15 @@ if(!selfHealStaleBuild()){
   // any debounced write the moment the app stops being visible
   addEventListener("pagehide", flushPending);
   document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "hidden") flushPending(); });
+
+  /* Reopening the app the next day is the common case, and until the screen is rebuilt
+     every "today" on it is yesterday's. Check on the way back in, on restore from the
+     back-forward cache, and once a minute for an app left open across midnight. */
+  const checkDay = ()=>{ if(dayRollover()) render(); };
+  document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "visible") checkDay(); });
+  addEventListener("pageshow", checkDay);
+  addEventListener("focus", checkDay);
+  setInterval(checkDay, 60000);
 
   /* Cloud backup runs on a timer while the app is open rather than on the way out:
      iOS gives a backgrounded web app almost no time to finish a request, and a body
