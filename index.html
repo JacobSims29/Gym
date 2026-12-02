@@ -1410,7 +1410,15 @@ function weightsIn(fromMs, toMs){
 }
 
 function tdeeOver(days){
-  const end = pd(today()).getTime(), start = end - days*864e5;
+  /* The window is anchored on the most recent weigh-in, not on today. Anchored on today
+     it slid forward every midnight: the oldest weigh-in dropped off the back while no new
+     one had yet arrived at the front, so the figure moved every morning on no new
+     information, and moved most when weigh-ins were sparse enough for one point to carry
+     real leverage. Anchored here it changes when a weigh-in or a logged day changes it,
+     and holds still otherwise. */
+  const anchor = latestWeight();
+  if(!anchor) return null;
+  const end = pd(anchor.date).getTime(), start = end - days*864e5;
   const pts = weightsIn(start, end);
   if(pts.length < TDEE_MIN_WEIGHTS) return null;
   const fit = ols(pts);
@@ -1447,7 +1455,7 @@ function tdeeOver(days){
   const perWeek = fit.slope*7, seWeek = fit.se*7;
   const k = perWeek < 0 ? K_LOSS : K_GAIN;
   return {
-    days, weighIns: pts.length, loggedDays: full.length, partial, floor,
+    days, asOf: anchor.date, weighIns: pts.length, loggedDays: full.length, partial, floor,
     intakeDays, coverage: full.length/intakeDays,
     perWeek, seWeek, intake, k,
     tdee: intake - k*perWeek/7,
@@ -1478,7 +1486,7 @@ function tdeeCard(){
   const rate = e.perWeek;
   const dir = rate < -0.05 ? "losing" : rate > 0.05 ? "gaining" : "holding";
   const body = `<div class="sub" style="margin-top:8px;line-height:1.6">
-      Over the last ${e.days} days: ${e.weighIns} weigh-ins, and ${e.loggedDays} of the ${e.intakeDays} days those weigh-ins measure are fully logged (${Math.round(e.coverage*100)}%).${e.partial ? ` ${e.partial} day${e.partial===1?"":"s"} under ${commas(Math.round(e.floor))} cal left out as part-logged.` : ""}<br>
+      ${e.asOf === today() ? "" : `As of your ${shortD(e.asOf)} weigh-in — it will not move again until you weigh in.<br>`}Over the ${e.days} days to then: ${e.weighIns} weigh-ins, and ${e.loggedDays} of the ${e.intakeDays} days those weigh-ins measure are fully logged (${Math.round(e.coverage*100)}%).${e.partial ? ` ${e.partial} day${e.partial===1?"":"s"} under ${commas(Math.round(e.floor))} cal left out as part-logged.` : ""}<br>
       Averaging ${commas(Math.round(e.intake))} cal a day while ${dir} ${Math.abs(rate).toFixed(2)} lb/week.
     </div>`;
   if(e.confident) return `<div class="card">
