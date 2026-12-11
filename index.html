@@ -95,6 +95,9 @@
   .copyrow{padding:12px 16px;border-top:1px solid var(--line)}
   .pill{font-size:12px;font-family:ui-monospace,Menlo,monospace;background:#1e293b;color:#93c5fd;padding:3px 8px;border-radius:10px;margin-left:6px}
   .pill.p{background:#2e1065;color:#c4b5fd}
+  .xbadge{font-size:10px;text-transform:uppercase;letter-spacing:.04em;border-radius:6px;
+    padding:2px 6px;margin-left:8px;border:1px solid var(--line2);color:var(--dimmer)}
+  .xbadge.ex{color:#f87171;border-color:#7f1d1d}
   .bwrow{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:13px;color:var(--dim)}
   .bwrow input{width:auto;margin:0}
   .pill.c{background:#052e21;color:#34d399}
@@ -253,7 +256,11 @@ const START = "2026-07-06";
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 const BUILD = "stage3";   // shown on the Backup tab so you can see which build is live
-const SCHEMA = 14;  // bump whenever the saved data shape changes, and add a migration below
+const SCHEMA = 15;  // bump whenever the saved data shape changes, and add a migration below
+/* Days after a phase starts whose weigh-ins are kept out of the statistics. Changing
+   training or calories moves several pounds of water and glycogen in the first week,
+   which is not the thing any of these numbers are trying to measure. 0 turns it off. */
+const SETTLE_DEFAULT = 7;
 const SCRATCH_KEY = "gymlog.scratch.v1";   // the hot path: rewritten while you type a set, kept out of the main blob
 const LIB_STALE_KEY = "gymlog.lib.v1";     // retired in v13; removed on load to reclaim the space
 const PRE_KEY = "gymlog.pre.v1";           // copy of the data as it stood before the last upgrade
@@ -448,6 +455,16 @@ const MIGRATIONS = {
     if(!Array.isArray(d.mealTemplates)) d.mealTemplates = [];
     return d;
   },
+  /* 14 → 15: phases carry `settleDays`, and weigh-ins may carry `excluded`. Existing
+     phases get the default so the window applies to history too — the point of it is
+     that past phase changes also have water spikes at their start. `excluded` is absent
+     until someone taps a weigh-in, and absent reads as not excluded. */
+  14(d){
+    const fix = ph => { if(ph && ph.settleDays == null) ph.settleDays = SETTLE_DEFAULT; };
+    fix(d.phase);
+    if(Array.isArray(d.phases)) d.phases.forEach(fix);
+    return d;
+  },
   // 13 → 14: exercises may carry `bw`, the bodyweight frozen in when the set was logged;
   // foods carry `added`, the moment they were created. Both are absent on old records and
   // are read as absent, so nothing here rewrites history — the field is only stamped on
@@ -487,6 +504,7 @@ let scratchTimer = null;
 
 function save(){
   if(blocked) return;                       // never write over data we failed to read
+  invalidateSettle();
   try{ D.schema = SCHEMA; localStorage.setItem(KEY, JSON.stringify(D)); err=""; syncDirty = true; }
   catch(e){ err="Storage is full — export a backup to be safe."; }
 }
@@ -1041,37 +1059,181 @@ function viewPlan(){
   return h;
 }
 
+/* ============ which weigh-ins the statistics use ============
+   A weigh-in is *ignored* for statistics when it is either excluded by hand or falls in
+   a phase's settling window. Ignored points are never altered or deleted — they stay in
+   the data, stay on the chart, and stay in what the coach is shown. They are only kept
+   out of the lines fitted through them.                                                */
+let settleCache = null;
+function invalidateSettle(){ settleCache = null; }
+function settleWindows(){
+  if(settleCache) return settleCache;
+  const out = [];
+  const add = ph => {
+    const n = ph && ph.settleDays != null ? (+ph.settleDays || 0) : 0;
+    if(!ph || !ph.start || n <= 0) return;
+    /* Day arithmetic, not milliseconds: adding n*864e5 across a daylight-saving change
+       lands at 23:00 the day before and iso() would then report the wrong end date. */
+    const e = pd(ph.start); e.setDate(e.getDate() + n);
+    out.push({ start: ph.start, endExcl: iso(e), days: n });
+  };
+  (D.phases || []).forEach(add);
+  add(D.phase);
+  settleCache = out;
+  return out;
+}
+// "excluded", "settling", or null
+function ignoreReason(w){
+  if(!w) return null;
+  if(w.excluded) return "excluded";
+  for(const s of settleWindows()) if(w.date >= s.start && w.date < s.endExcl) return "settling";
+  return null;
+}
+const isClean = w => !ignoreReason(w);
+function cleanWeights(){ return (D.weights || []).filter(isClean); }
+function latestCleanWeight(){
+  const asc = cleanWeights().sort((a,b)=>a.date.localeCompare(b.date));
+  return asc.length ? asc[asc.length-1] : null;
+}
+function toggleWeightExcluded(date){
+  const w = (D.weights || []).find(x => x.date === date);
+  if(!w) return;
+  if(w.excluded) delete w.excluded; else w.excluded = true;   // tap again to undo
+  invalidateSettle(); save(); render();
+}
+
+/* ============ trend weight ============
+   What the scale would read today with the daily noise taken out: a least-squares line
+   through the clean readings of the last fortnight, read at today's date. Distinct from
+   the amber line on the chart, which is an EWMA — a smoother for the eye, weighted
+   towards the most recent reading and with no error bar to its name.
+
+   The window never reaches back past the current phase's first clean day. A fortnight
+   that straddles a phase change is fitting one line through two different regimes, and
+   the answer it gives belongs to neither.                                            */
+const TREND_DAYS = 14, TREND_MIN_PTS = 7, TREND_MIN_SPAN = 10, TREND_AVG_DAYS = 7;
+
+function trendWeight(){
+  const todayMs = pd(today()).getTime();
+  let floorMs = todayMs - TREND_DAYS*864e5;
+
+  // the current phase's first day that statistics will look at
+  const ph = D.phase;
+  if(ph && ph.start){
+    const n = ph.settleDays != null ? (+ph.settleDays || 0) : 0;
+    const f = pd(ph.start); f.setDate(f.getDate() + n);
+    if(f.getTime() > floorMs) floorMs = f.getTime();
+  }
+
+  const within = fromMs => cleanWeights()
+    .filter(w => { const t = pd(w.date).getTime(); return t >= fromMs && t <= todayMs; })
+    .sort((a,b)=>a.date.localeCompare(b.date));
+
+  const pts = within(floorMs);
+  const span = pts.length >= 2
+    ? (pd(pts[pts.length-1].date).getTime() - pd(pts[0].date).getTime())/864e5 : 0;
+
+  if(pts.length >= TREND_MIN_PTS && span >= TREND_MIN_SPAN){
+    const fit = ols(pts.map(w => ({ x:(pd(w.date).getTime()-floorMs)/864e5, y:+w.value })));
+    if(fit){
+      const at = olsAt(fit, (todayMs-floorMs)/864e5);
+      return { kind:"fit", value:at.value, se:at.se, perWeek:fit.slope*7,
+               n:pts.length, days:Math.round(span), from:pts[0].date };
+    }
+  }
+
+  // too little to fit a line through: the plain mean of the last week's clean readings
+  const recent = within(Math.max(floorMs, todayMs - TREND_AVG_DAYS*864e5));
+  if(recent.length)
+    return { kind:"avg", value: recent.reduce((a,w)=>a+(+w.value),0)/recent.length,
+             se:null, perWeek:null, n:recent.length, days:TREND_AVG_DAYS, from:recent[0].date };
+
+  return { kind:"none", n:0 };
+}
+
+function trendCard(){
+  const t = trendWeight();
+  if(!t || t.kind === "none"){
+    return `<div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <span class="sub">Trend weight</span><span class="sub">settling</span>
+      </div>
+      <p class="sub" style="margin-top:4px">No weigh-ins yet that the statistics will use. The number above is your last raw reading.</p>
+    </div>`;
+  }
+  const val = `${t.value.toFixed(1)}`;
+  const tail = t.kind === "fit"
+    ? ` <span class="sub">± ${t.se.toFixed(1)} lb</span>`
+    : ` <span class="sub">lb (avg)</span>`;
+  const note = t.kind === "fit"
+    ? `Least-squares fit through ${t.n} clean weigh-ins over ${t.days} days, read at today. ${t.perWeek>0?"+":""}${t.perWeek.toFixed(2)} lb/week.`
+    : `Mean of ${t.n} clean weigh-in${t.n===1?"":"s"} in the last ${t.days} days — not enough yet to fit a line (needs ${TREND_MIN_PTS} over ${TREND_MIN_SPAN} days).`;
+  return `<div class="card" style="margin-bottom:16px">
+    <div class="row" style="justify-content:space-between;align-items:baseline">
+      <span class="sub">Trend weight</span>
+      <span class="mono" style="font-size:15px">${val}${tail}</span>
+    </div>
+    <p class="sub" style="margin-top:4px">${note}</p>
+  </div>`;
+}
+
 /* ============ weight view ============ */
 function chartSVG(){
   const asc = [...D.weights].sort((a,b)=>a.date.localeCompare(b.date));
   if(asc.length < 2) return `<p class="sub" style="text-align:center;padding:24px 0">Log two weigh-ins and the graph appears.</p>`;
 
-  // EWMA trend, weighted by elapsed DAYS rather than by measurement index, so a
-  // gap between weigh-ins decays the old value the way real time would.
-  // alpha is per day: the previous trend keeps (1-alpha)^Δdays of its weight.
+  const marks = asc.map(w => ({ w, reason: ignoreReason(w) }));
+  const clean = marks.filter(m => !m.reason).map(m => m.w);
+  const wins = settleWindows();
+
+  /* EWMA trend over the clean points only, weighted by elapsed DAYS rather than by
+     measurement index so a gap decays the old value the way real time would. It is
+     re-seeded at the first clean point after a phase's settling window: carrying the
+     old trend across that gap would drag the pre-phase level over the new one, which
+     is the drift the window exists to remove. */
   const alphaDay = 0.25;
   const trend = [];
-  asc.forEach((w,i)=>{
-    if(i===0){ trend.push(w.value); return; }
-    const gap = Math.max(1, (pd(w.date).getTime()-pd(asc[i-1].date).getTime())/864e5);
+  clean.forEach((w,i)=>{
+    if(i === 0 || wins.some(sw => sw.start > clean[i-1].date && sw.start <= w.date)){
+      trend.push(w.value); return;                    // re-seed
+    }
+    const gap = Math.max(1, (pd(w.date).getTime()-pd(clean[i-1].date).getTime())/864e5);
     const a = 1 - Math.pow(1-alphaDay, gap);          // → 1 as the gap grows
     trend.push(a*w.value + (1-a)*trend[i-1]);
   });
 
-  // lb/week from a linear fit over the trailing 4 weeks (falls back to all data if <2 points in window)
-  const latest = pd(asc[asc.length-1].date).getTime();
-  const win = asc.filter(w => (latest - pd(w.date).getTime())/864e5 <= 28);
-  const reg = win.length >= 2 ? win : asc;
-  const isWindow = win.length >= 2;
-  const rday0 = pd(reg[0].date).getTime();
-  const xs = reg.map(w => (pd(w.date).getTime()-rday0)/864e5);
-  const ys = reg.map(w => w.value);
-  const n = xs.length, sx=xs.reduce((a,b)=>a+b,0), sy=ys.reduce((a,b)=>a+b,0),
-        sxx=xs.reduce((a,b)=>a+b*b,0), sxy=xs.reduce((a,b,i)=>a+b*ys[i],0);
-  const denom = n*sxx - sx*sx;
-  const slopeWk = denom ? ((n*sxy - sx*sy)/denom)*7 : 0;
+  /* lb/week from a linear fit over the trailing 4 weeks of clean points. A line through
+     three readings a few days apart is noise with a decimal point on it, so under these
+     thresholds the card reports how far off a usable rate is instead of printing one. */
+  const REG_MIN_PTS = 10, REG_MIN_SPAN = 14;
+  /* A settling window that has already begun is also a reset line for the rate. Without
+     it the trend re-seeds at the phase change while the number beside it still describes
+     the regime before it — a bulk would report the old cut's rate for weeks. Older reset
+     lines fall outside the 28 days on their own, so this only binds after a change. */
+  const nowDs = today();
+  const resets = wins.filter(sw => sw.start <= nowDs).map(sw => sw.endExcl).sort();
+  const resetFrom = resets.length ? resets[resets.length-1] : null;
+  const lastClean = clean.length ? pd(clean[clean.length-1].date).getTime() : null;
+  const win = lastClean == null ? []
+            : clean.filter(w => (lastClean - pd(w.date).getTime())/864e5 <= 28
+                             && (!resetFrom || w.date >= resetFrom));
+  const regSpan = win.length >= 2
+    ? (pd(win[win.length-1].date).getTime() - pd(win[0].date).getTime())/864e5 : 0;
+  const regOK = win.length >= REG_MIN_PTS && regSpan >= REG_MIN_SPAN;
+  let slopeWk = null, pctWk = null;
+  if(regOK){
+    const rday0 = pd(win[0].date).getTime();
+    const xs = win.map(w => (pd(w.date).getTime()-rday0)/864e5);
+    const ys = win.map(w => w.value);
+    const n = xs.length, sx=xs.reduce((a,b)=>a+b,0), sy=ys.reduce((a,b)=>a+b,0),
+          sxx=xs.reduce((a,b)=>a+b*b,0), sxy=xs.reduce((a,b,i)=>a+b*ys[i],0);
+    const denom = n*sxx - sx*sx;
+    slopeWk = denom ? ((n*sxy - sx*sy)/denom)*7 : 0;
+    const ref = clean[clean.length-1].value;
+    pctWk = ref ? slopeWk/ref*100 : null;
+  }
 
-  const allV = [...asc.map(w=>w.value), ...trend];
+  const allV = [...asc.map(w=>w.value), ...trend];      // asc has >= 2 entries, so never empty
   const min = Math.min(...allV)-1, max = Math.max(...allV)+1;
   const W=440,H=160,L=34,R=8,T=10,B=22;
 
@@ -1100,18 +1262,35 @@ function chartSVG(){
     }
   }
 
-  const dots = asc.map(w=>`<circle cx="${x(w.date).toFixed(1)}" cy="${y(w.value).toFixed(1)}" r="2" fill="#525252"/>`).join("");
-  const trendPts = trend.map((v,i)=>`${x(asc[i].date).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  // a faint band behind each settling window, clipped to the plotted range
+  const bands = wins.map(sw => {
+    const a = Math.max(L, x(sw.start)), b = Math.min(W-R, x(sw.endExcl));
+    return b > a ? `<rect x="${a.toFixed(1)}" y="${T}" width="${(b-a).toFixed(1)}" height="${H-T-B}" fill="#a3a3a3" opacity="0.09"/>` : "";
+  }).join("");
 
-  const slopeStr = (slopeWk>0?"+":"") + slopeWk.toFixed(2) + " lb/wk";
-  const slopeColor = slopeWk < 0 ? "var(--good)" : (slopeWk > 0 ? "var(--dim)" : "var(--dimmer)");
+  // ignored readings stay on the chart, drawn hollow so the gap in the line has a cause
+  const dots = marks.map(m => {
+    const cx = x(m.w.date).toFixed(1), cy = y(m.w.value).toFixed(1);
+    if(!m.reason) return `<circle cx="${cx}" cy="${cy}" r="2" fill="#525252"/>`;
+    return `<circle cx="${cx}" cy="${cy}" r="2.6" fill="none" stroke="${m.reason==="excluded"?"#f87171":"#737373"}" stroke-width="1"/>`;
+  }).join("");
+  const trendPts = trend.map((v,i)=>`${x(clean[i].date).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+
+  const slopeColor = slopeWk == null ? "var(--dimmer)"
+                   : slopeWk < 0 ? "var(--good)" : slopeWk > 0 ? "var(--dim)" : "var(--dimmer)";
+  const rateHTML = regOK
+    ? `<span class="mono" style="color:${slopeColor};font-size:13px">${slopeWk>0?"+":""}${slopeWk.toFixed(2)} lb/wk</span>`
+      + (pctWk != null ? ` <span class="sub" style="font-size:12px">${pctWk>0?"+":""}${pctWk.toFixed(2)}%/wk</span>` : "")
+    : `<span class="sub" style="font-size:12px">Settling — ${win.length} of ${REG_MIN_PTS} clean day${win.length===1?"":"s"}</span>`;
+  const nIgnored = marks.length - clean.length;
 
   return `<div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:6px">
-      <span class="sub">${isWindow ? "4-wk rate" : "rate (all data)"}</span>
-      <span class="mono" style="color:${slopeColor};font-size:13px">${slopeStr}</span>
+      <span class="sub">4-wk rate</span>
+      <span>${rateHTML}</span>
     </div>
     <svg viewBox="0 0 ${W} ${H}" width="100%" height="170">
+      ${bands}
       ${grid}
       ${ticks}
       ${dots}
@@ -1119,7 +1298,8 @@ function chartSVG(){
       <text x="${L}" y="${H-4}" fill="#525252" font-size="10">${shortD(asc[0].date)}</text>
       <text x="${W-R}" y="${H-4}" fill="#525252" font-size="10" text-anchor="end">${shortD(asc[asc.length-1].date)}</text>
     </svg>
-    <p class="sub" style="margin-top:4px">Gray dots are each weigh-in; the amber line is the smoothed trend.</p>
+    <p class="sub" style="margin-top:4px">Gray dots are each weigh-in; the amber line is an EWMA smoother for the eye — the trend weight above is the fitted one.${
+      nIgnored ? ` ${nIgnored} hollow ${nIgnored===1?"dot is":"dots are"} left out of the trend and the rate — shaded stretches are the days after a phase change. Tap a date in the list below to leave one out or put it back.` : ""}</p>
   </div>`;
 }
 function viewWeight(){
@@ -1131,6 +1311,7 @@ function viewWeight(){
     <div><div class="eyebrow">Bodyweight</div><h2 class="mono">${cur!==null ? cur+" lb" : "—"}</h2></div>
     ${delta!==null ? `<span class="mono" style="font-size:13px;color:${delta<0?"var(--good)":"var(--dim)"}">${delta>0?"+":""}${delta.toFixed(1)} lb since start</span>` : ""}
   </div>
+  ${trendCard()}
   ${chartSVG()}
   ${phaseCard()}
   ${phaseHistoryCard()}
@@ -1144,10 +1325,14 @@ function viewWeight(){
   </div>`;
   if(D.weights.length){
     h += `<div class="card">`;
+    h += `<p class="sub" style="margin:0 0 10px">Tap a date to leave that reading out of the trend and the rate, or to put it back. The number itself is never changed.</p>`;
     D.weights.forEach(w=>{
+      const reason = ignoreReason(w);
+      const badge = reason === "excluded" ? `<span class="xbadge ex">excluded</span>`
+                  : reason === "settling" ? `<span class="xbadge">settling</span>` : "";
       h += `<div class="list-row">
-        <span style="font-size:14px;color:var(--dim)">${dow(w.date)} ${shortD(w.date)}</span>
-        <span class="row"><span class="mono">${w.value} lb</span><button class="icon" onclick="delWeight('${w.date}')">🗑</button></span>
+        <button class="tap" onclick="toggleWeightExcluded('${w.date}')">${dow(w.date)} ${shortD(w.date)}${badge}</button>
+        <span class="row"><span class="mono"${reason?` style="opacity:.45;text-decoration:line-through"`:""}>${w.value} lb</span><button class="icon" onclick="delWeight('${w.date}')">🗑</button></span>
       </div>`;
     });
     h += `</div>`;
@@ -1195,6 +1380,12 @@ function weightNear(ds, maxDays){
   return best;
 }
 
+function setPhaseSettleDays(v){
+  if(!D.phase) return;
+  const n = Math.max(0, Math.min(60, Math.round(parseFloat(v) || 0)));
+  D.phase.settleDays = n;
+  invalidateSettle(); err = ""; save(); render();
+}
 function setPhaseStart(v){
   if(!D.phase || !v) return;
   if(v > today()){ err = "A phase can't start in the future."; render(); return; }
@@ -1235,7 +1426,8 @@ function startPhase(type, level){
     lo = target*0.6; hi = target*1.4;          // a band around the target, not a knife edge
   }
   D.phase = { id:uid("ph"), type, level: type==="gain" ? (level||"intermediate") : null,
-              start: today(), startWeight: +w.value, loPctWk: lo, hiPctWk: hi };
+              start: today(), startWeight: +w.value, loPctWk: lo, hiPctWk: hi,
+              settleDays: SETTLE_DEFAULT };
   save(); render();
 }
 
@@ -1256,7 +1448,9 @@ function phaseProgress(ph){
   const weeks = Math.max(0, (end - startMs)/6048e5);
   const pts = weightsIn(startMs - 864e5, end);
   const fit = pts.length >= 3 ? ols(pts) : null;
-  const w = latestWeight();
+  // the overall change is measured to the latest reading the statistics trust, so a
+  // water spike on the most recent morning cannot trip the phase warnings
+  const w = latestCleanWeight() || latestWeight();
   const now = w ? +w.value : null;
   const changed = now != null ? now - ph.startWeight : null;
   const loLb = ph.loPctWk/100 * ph.startWeight, hiLb = ph.hiPctWk/100 * ph.startWeight;
@@ -1333,6 +1527,12 @@ function phaseCard(){
              value="${ph.startWeight}" onchange="setPhaseStartWeight(this.value)">
       <span class="sub">lb</span>
     </div>
+    <label class="bwrow" style="margin-top:10px">
+      <span>Ignore first</span>
+      <input class="num" style="width:56px" type="number" inputmode="numeric" min="0" max="60" step="1"
+             value="${ph.settleDays != null ? ph.settleDays : SETTLE_DEFAULT}" onchange="setPhaseSettleDays(this.value)">
+      <span>days for stats</span>
+    </label>
     <div class="sub" style="margin-top:8px;line-height:1.7">
       ${ph.level ? GAIN_LEVELS[ph.level].label + "<br>" : ""}Target ${arrow}${pr.loLb.toFixed(2)}–${pr.hiLb.toFixed(2)} lb/week${
         ph.type==="gain" ? ` (${GAIN_LEVELS[ph.level].perMonth}% of bodyweight a month)` :
@@ -1398,11 +1598,24 @@ function ols(pts){
   let ss = 0;
   pts.forEach(p => { const r = p.y - (a + b*p.x); ss += r*r; });
   const s2 = ss/(n-2);
-  return { slope:b, se: Math.sqrt(s2/sxx), n };
+  // intercept, mx, sxx and s2 come out too so a caller can read the line at a point
+  return { slope:b, se: Math.sqrt(s2/sxx), n, intercept:a, s2, mx, sxx };
+}
+/* The fitted value at x0 and the standard error of that value:
+   s * sqrt(1/n + (x0 - x̄)² / Sxx). The second term is why reading the line beyond the
+   last weigh-in widens the interval — the further from the middle of the data, the less
+   the fit has to say. */
+function olsAt(fit, x0){
+  if(!fit) return null;
+  return {
+    value: fit.intercept + fit.slope*x0,
+    se: Math.sqrt(Math.max(0, fit.s2) * (1/fit.n + Math.pow(x0 - fit.mx, 2)/fit.sxx))
+  };
 }
 
 function weightsIn(fromMs, toMs){
   return D.weights
+    .filter(isClean)                       // settling-window and hand-excluded points sit out
     .map(w => ({ t: pd(w.date).getTime(), y: +w.value }))
     .filter(w => w.t > fromMs && w.t <= toMs && isFinite(w.y))
     .sort((a,b) => a.t - b.t)
@@ -1436,8 +1649,12 @@ function tdeeOver(days){
   if(intakeDays < 1) return null;
 
   const logged = [];
-  for(let t = firstMs; t <= lastMs - 864e5; t += 864e5){
-    const ds = iso(new Date(t));
+  /* Walk calendar days, not 24-hour steps: adding 864e5 to a local midnight lands at
+     23:00 the same day when the clocks go back, which repeated one day and dropped
+     another. */
+  const stopDs = iso(new Date(lastMs));                       // exclusive: the last weigh-in's own day
+  for(let d = new Date(firstMs); iso(d) < stopDs; d.setDate(d.getDate()+1)){
+    const ds = iso(d);
     if(dayEntries(ds).length) logged.push(ds);   // no entries at all: the day is unknown, not zero
   }
   if(!logged.length) return null;
@@ -2858,17 +3075,26 @@ function buildCoachContext(hist){
   const asc = [...D.weights].sort((a,b)=>a.date.localeCompare(b.date));
   L.push("\n=== BODYWEIGHT (full history) ===");
   if(asc.length){
+    const cleanAsc = asc.filter(isClean);
+    const nIgn = asc.length - cleanAsc.length;
     L.push(`${asc.length} weigh-ins, ${asc[0].date} (${asc[0].value} lb) → ${asc[asc.length-1].date} (${asc[asc.length-1].value} lb).`);
-    const rAll = linRateWk(asc), r4 = weeklyRate(asc);
-    if(rAll!=null) L.push(`Overall rate: ${rAll.toFixed(2)} lb/week. Recent 4-week rate: ${r4.toFixed(2)} lb/week.`);
+    if(nIgn) L.push(`${nIgn} of them are marked below and are NOT used in any rate here: "settling" means the first days of a phase, when a change in food or training moves water weight rather than tissue; "excluded" means the user judged that reading unrepresentative. Read them as context, not as trend, and do not recompute rates from them.`);
+    const rAll = cleanAsc.length >= 2 ? linRateWk(cleanAsc) : null;
+    const r4   = cleanAsc.length >= 2 ? weeklyRate(cleanAsc) : null;
+    if(rAll != null) L.push(`Overall rate: ${rAll.toFixed(2)} lb/week. Recent 4-week rate: ${r4 != null ? r4.toFixed(2) + " lb/week" : "not enough clean weigh-ins"}. Both from the ${cleanAsc.length} unmarked weigh-ins.`);
+    else L.push("Not enough unmarked weigh-ins to fit a rate.");
     const show = asc.length > 40 ? asc.slice(-40) : asc;
-    L.push(`${asc.length>40?"Last 40 ":"All "}weigh-ins: ${show.map(w=>w.date+":"+w.value).join(", ")}`);
+    L.push(`${asc.length>40?"Last 40 ":"All "}weigh-ins: ${show.map(w=>{
+      const r = ignoreReason(w);
+      return w.date + ":" + w.value + (r ? `(${r})` : "");
+    }).join(", ")}`);
   } else L.push("None logged.");
 
   L.push("\n=== CURRENT PHASE ===");
   if(D.phase){
     const ph = D.phase, def = PHASES[ph.type], pr = phaseProgress(ph);
     L.push(`${def.label}, started ${ph.start} at ${ph.startWeight} lb — week ${Math.floor(pr.weeks)+1} of an intended ${def.weeks[0]}-${def.weeks[1]}.`);
+    if(ph.settleDays > 0) L.push(`The first ${ph.settleDays} days of this phase are treated as a settling window and sit out of every rate above.`);
     L.push(`Target band ${pr.loLb.toFixed(2)}-${pr.hiLb.toFixed(2)} lb/week${ph.level?` (${GAIN_LEVELS[ph.level].label})`:""}. Observed ${pr.perWeek!=null?pr.perWeek.toFixed(2)+" lb/week":"not enough weigh-ins"}${pr.changed!=null?`, ${pr.changed>0?"+":""}${pr.changed.toFixed(1)} lb overall (${pr.pctChanged.toFixed(1)}% of start)`:""}.`);
     const warn = phaseWarnings(ph, pr);
     if(warn.length) L.push("Flags: " + warn.join(" "));
@@ -3495,6 +3721,7 @@ function viewBlocked(){
 
 /* ============ render ============ */
 function render(){
+  invalidateSettle();
   // remember which text field was focused, so a re-render doesn't drop the keyboard mid-type
   const act = document.activeElement;
   let focus = null;
