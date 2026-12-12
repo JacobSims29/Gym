@@ -1064,19 +1064,31 @@ function viewPlan(){
    a phase's settling window. Ignored points are never altered or deleted — they stay in
    the data, stay on the chart, and stay in what the coach is shown. They are only kept
    out of the lines fitted through them.                                                */
+/* The days a phase's settling window covers: the n days AFTER the start date, not
+   counting the start date itself. A weigh-in is taken first thing in the morning, so the
+   reading on the start day measures the day before the phase began — it is the baseline,
+   and it is the same reading the phase stores as startWeight. Excluding it would have the
+   app set its own baseline from a number it then refused to look at. */
+function settleRange(ph){
+  const n = ph && ph.settleDays != null ? (+ph.settleDays || 0) : 0;
+  if(!ph || !ph.start || n <= 0) return null;
+  /* Day arithmetic, not milliseconds: adding n*864e5 across a daylight-saving change
+     lands at 23:00 the day before and iso() would then report the wrong date. */
+  const from = pd(ph.start); from.setDate(from.getDate() + 1);
+  const to   = pd(ph.start); to.setDate(to.getDate() + n + 1);
+  return { start: iso(from), endExcl: iso(to), days: n, phaseStart: ph.start };
+}
+// the first day a phase's statistics trust again
+function firstCleanDay(ph){
+  const r = settleRange(ph);
+  return r ? r.endExcl : (ph && ph.start) || null;
+}
 let settleCache = null;
 function invalidateSettle(){ settleCache = null; }
 function settleWindows(){
   if(settleCache) return settleCache;
   const out = [];
-  const add = ph => {
-    const n = ph && ph.settleDays != null ? (+ph.settleDays || 0) : 0;
-    if(!ph || !ph.start || n <= 0) return;
-    /* Day arithmetic, not milliseconds: adding n*864e5 across a daylight-saving change
-       lands at 23:00 the day before and iso() would then report the wrong end date. */
-    const e = pd(ph.start); e.setDate(e.getDate() + n);
-    out.push({ start: ph.start, endExcl: iso(e), days: n });
-  };
+  const add = ph => { const r = settleRange(ph); if(r) out.push(r); };
   (D.phases || []).forEach(add);
   add(D.phase);
   settleCache = out;
@@ -1120,9 +1132,8 @@ function trendWeight(){
   // the current phase's first day that statistics will look at
   const ph = D.phase;
   if(ph && ph.start){
-    const n = ph.settleDays != null ? (+ph.settleDays || 0) : 0;
-    const f = pd(ph.start); f.setDate(f.getDate() + n);
-    if(f.getTime() > floorMs) floorMs = f.getTime();
+    const f = firstCleanDay(ph);
+    if(f && pd(f).getTime() > floorMs) floorMs = pd(f).getTime();
   }
 
   const within = fromMs => cleanWeights()
@@ -1484,10 +1495,10 @@ function phaseCard(){
       <span class="sub">lb</span>
     </div>
     <label class="bwrow" style="margin-top:10px">
-      <span>Ignore first</span>
+      <span>Ignore</span>
       <input class="num" style="width:56px" type="number" inputmode="numeric" min="0" max="60" step="1"
              value="${ph.settleDays != null ? ph.settleDays : SETTLE_DEFAULT}" onchange="setPhaseSettleDays(this.value)">
-      <span>days for stats</span>
+      <span>days after the start</span>
     </label>
     <div class="sub" style="margin-top:8px;line-height:1.7">
       ${ph.level ? GAIN_LEVELS[ph.level].label + "<br>" : ""}Target ${arrow}${pr.loLb.toFixed(2)}–${pr.hiLb.toFixed(2)} lb/week${
@@ -3047,7 +3058,7 @@ function buildCoachContext(hist){
   if(D.phase){
     const ph = D.phase, def = PHASES[ph.type], pr = phaseProgress(ph);
     L.push(`${def.label}, started ${ph.start} at ${ph.startWeight} lb — week ${Math.floor(pr.weeks)+1} of an intended ${def.weeks[0]}-${def.weeks[1]}.`);
-    if(ph.settleDays > 0) L.push(`The first ${ph.settleDays} days of this phase are treated as a settling window and sit out of every rate above.`);
+    if(ph.settleDays > 0) L.push(`The ${ph.settleDays} days after ${ph.start} are a settling window and sit out of every rate above. The ${ph.start} weigh-in itself is the baseline and is used — it was taken in the morning, before the change took effect.`);
     L.push(`Target band ${pr.loLb.toFixed(2)}-${pr.hiLb.toFixed(2)} lb/week${ph.level?` (${GAIN_LEVELS[ph.level].label})`:""}. Observed ${pr.perWeek!=null?pr.perWeek.toFixed(2)+" lb/week":"not enough weigh-ins"}${pr.changed!=null?`, ${pr.changed>0?"+":""}${pr.changed.toFixed(1)} lb overall (${pr.pctChanged.toFixed(1)}% of start)`:""}.`);
     const warn = phaseWarnings(ph, pr);
     if(warn.length) L.push("Flags: " + warn.join(" "));
