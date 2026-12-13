@@ -1590,13 +1590,18 @@ function weightsIn(fromMs, toMs){
 }
 
 function tdeeOver(days){
-  /* The window is anchored on the most recent weigh-in, not on today. Anchored on today
-     it slid forward every midnight: the oldest weigh-in dropped off the back while no new
-     one had yet arrived at the front, so the figure moved every morning on no new
-     information, and moved most when weigh-ins were sparse enough for one point to carry
-     real leverage. Anchored here it changes when a weigh-in or a logged day changes it,
-     and holds still otherwise. */
-  const anchor = latestWeight();
+  /* The window is anchored on the most recent weigh-in the statistics trust, not on today
+     and not on the most recent reading of any kind.
+
+     Not today: anchored there it slid forward every midnight, dropping the oldest weigh-in
+     off the back while no new one had arrived at the front, so the figure moved every
+     morning on no new information.
+
+     Not the latest raw reading either: a settling or hand-excluded reading would then move
+     the anchor a day forward, slide the window, and change the fit — which is exactly what
+     the reading was marked to prevent. Anchored on the latest clean reading, an ignored one
+     changes nothing at all. */
+  const anchor = latestCleanWeight();
   if(!anchor) return null;
   const end = pd(anchor.date).getTime(), start = end - days*864e5;
   const pts = weightsIn(start, end);
